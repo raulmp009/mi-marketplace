@@ -29,9 +29,130 @@ function productPage(p){if(!p)return `<div class="wrap page-hero"><h1>No encontr
 function emptyCart(){return `<div class="wrap cart-page"><div class="page-hero"><div class="eyebrow">Tu selección</div><h1>Tu carrito está vacío.</h1></div><div class="empty-state"><div><div class="empty-icon">⌁</div><h2>¿Empezamos por la tienda?</h2><p>Encuentra un kit para tu próxima práctica y añádelo aquí.</p><a class="button button-primary" href="/tienda" data-link>Ir al catálogo <span>↗</span></a></div></div></div>`}
 function summaryCard(actionHref,actionText){const subtotal=cartTotal();return `<aside class="summary-card"><h2>Resumen del pedido</h2><div class="summary-line"><span>Productos (${itemCount()})</span><span>${money(subtotal)}</span></div><div class="summary-line"><span>Envío</span><span>Demo</span></div><div class="summary-line total"><span>Total de prueba</span><span>${money(subtotal)}</span></div><a class="button button-primary" href="${actionHref}" data-link>${actionText} <span>↗</span></a><p class="summary-caption">Demostración académica · no se realiza ningún cobro.</p></aside>`}
 function cartPage(){const rows=cartRows();if(!rows.length)return emptyCart();return `<div class="wrap cart-page"><section class="page-hero"><div class="eyebrow">Tu selección</div><h1>El carrito.</h1><p>Revisa las unidades antes de continuar con el checkout de demostración.</p></section><div class="cart-layout"><div class="cart-items">${rows.map(p=>`<article class="cart-row"><div class="cart-thumb">${p.emoji}</div><div><h3><a href="/producto/${p.id}" data-link>${safe(p.name)}</a></h3><p>${safe(p.module)} · orientativo</p><button class="remove-link" data-remove="${p.id}">Quitar</button></div><div class="cart-qty"><button data-cart-change="${p.id}" data-delta="-1" aria-label="Reducir unidades">−</button><span>${p.qty}</span><button data-cart-change="${p.id}" data-delta="1" aria-label="Aumentar unidades">+</button></div><span class="cart-row-price">${money(p.price*p.qty)}</span></article>`).join("")}</div>${summaryCard("/checkout","Ir al checkout")}</div></div>`}
-function checkoutPage(){if(!itemCount())return emptyCart();const cancelled=new URLSearchParams(location.search).has("cancelled");return `<div class="wrap checkout-page"><section class="page-hero"><div class="eyebrow">Último paso</div><h1>Finalizar compra.</h1><p>El pago se abre en Stripe Checkout en modo de prueba. No se realizará ningún cargo real.</p></section><div class="checkout-layout"><form class="checkout-form" id="checkout-form"><div class="form-section"><h2>Pago de prueba</h2><div class="demo-payment"><span class="demo-payment-icon">✓</span><span><b>Stripe Checkout · modo de prueba</b>La pasarela alojada de Stripe procesa los datos de prueba. No introduzcas datos de tarjeta reales.</span></div></div>${cancelled?`<div class="notice-banner">Pago cancelado. Tu carrito se ha conservado; puedes volver a intentarlo.</div>`:""}<div id="checkout-error" class="notice-banner" role="status" aria-live="polite" hidden></div><button class="button button-primary" type="submit">Continuar a Stripe en modo prueba <span>↗</span></button><p class="summary-caption">El importe se calcula en el servidor a partir del catálogo de la tienda.</p></form><div>${summaryCard("/carrito","Editar carrito")}</div></div></div>`}
-function successPage(){return `<div class="wrap"><section class="checkout-success" id="payment-status"><div class="success-icon">…</div><h2>Verificando el pago de prueba…</h2><p>Estamos comprobando el resultado con Stripe.</p></section></div>`}
-async function verifyPayment(){const status=document.getElementById("payment-status");if(!status)return;const sessionId=new URLSearchParams(location.search).get("session_id")||"";if(!sessionId){status.innerHTML=`<div class="success-icon">!</div><h2>No encontramos la sesión de Stripe.</h2><p>El carrito sigue guardado. Vuelve a la tienda para iniciar otra prueba.</p><a class="button button-primary" href="/tienda" data-link>Volver a la tienda</a>`;return}try{const response=await fetch(`/api/session?session_id=${encodeURIComponent(sessionId)}`,{cache:"no-store"});const data=await response.json();if(!response.ok||data.payment_status!=="paid"||data.demo!==true)throw new Error(data.error||"Stripe no confirma un pago de prueba completado.");cart={};saveCart();status.innerHTML=`<div class="success-icon">✓</div><h2>Pago de prueba completado.</h2><p>Stripe ha confirmado la sesión en modo de prueba. No se ha realizado ningún cargo real ni se enviará producto.</p><a class="button button-primary" href="/tienda" data-link>Volver a la tienda <span>↗</span></a>`}catch(error){status.innerHTML=`<div class="success-icon">!</div><h2>No se pudo verificar el pago.</h2><p>${safe(error.message||"Comprueba la configuración de Stripe en Cloudflare.")} El carrito se conserva.</p><a class="button button-primary" href="/carrito" data-link>Volver al carrito</a>`}}
+const DEMO_ORDER_KEY = "sti-marketplace-demo-order-v1";
+
+function deliveryWindow(postalCode) {
+  const code = String(postalCode || "").replace(/\D/g, "");
+  const prefix = code.slice(0, 2);
+  if (prefix === "07" || prefix === "35" || prefix === "38") {
+    return { zone: "Baleares o Canarias", min: 4, max: 7 };
+  }
+  if (prefix === "51" || prefix === "52") {
+    return { zone: "Ceuta o Melilla", min: 5, max: 8 };
+  }
+  return { zone: "Península", min: 2, max: 4 };
+}
+
+function addBusinessDays(start, days) {
+  const date = new Date(start);
+  let added = 0;
+  while (added < days) {
+    date.setDate(date.getDate() + 1);
+    if (date.getDay() !== 0 && date.getDay() !== 6) added += 1;
+  }
+  return date;
+}
+
+function formatDemoDate(value, includeTime = false) {
+  const options = includeTime
+    ? { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" }
+    : { weekday: "long", day: "numeric", month: "long" };
+  return new Intl.DateTimeFormat("es-ES", options).format(new Date(value));
+}
+
+function demoOrderSummary() {
+  const rows = cartRows().map(p =>
+    '<li><span>' + safe(p.name) + ' <small>× ' + p.qty + '</small></span><strong>' +
+    money(p.price * p.qty) + '</strong></li>'
+  ).join("");
+  return '<aside class="summary-card demo-checkout-summary">' +
+    '<h2>Resumen del pedido</h2>' +
+    '<ul class="demo-order-items">' + rows + '</ul>' +
+    '<div class="summary-line"><span>Envío de demostración</span><span>0,00 €</span></div>' +
+    '<div class="delivery-preview"><span>Plazo estimado</span><strong id="delivery-preview">Introduce el código postal</strong></div>' +
+    '<div class="summary-line total"><span>Total de prueba</span><span>' + money(cartTotal()) + '</span></div>' +
+    '<a class="button button-secondary" href="/carrito" data-link>Editar carrito</a>' +
+    '<p class="summary-caption">Pedido y envío ficticios para la práctica.</p>' +
+    '</aside>';
+}
+
+function checkoutPage() {
+  if (!itemCount()) return emptyCart();
+  return '<div class="wrap checkout-page demo-checkout">' +
+    '<section class="page-hero"><div class="eyebrow">Pago seguro de demostración</div>' +
+    '<h1>Pasarela de pago.</h1>' +
+    '<p>Simula el pago y consulta después el procedimiento del pedido y su plazo estimado de entrega.</p></section>' +
+    '<div class="checkout-layout">' +
+    '<form class="checkout-form demo-gateway" id="checkout-form">' +
+    '<div class="demo-gateway-head"><div class="demo-gateway-brand"><span class="demo-gateway-mark">STI</span>' +
+    '<span><strong>STI Pay</strong><small>Pasarela de práctica</small></span></div>' +
+    '<span class="demo-mode-badge">MODO DEMO</span></div>' +
+    '<div class="demo-payment"><span class="demo-payment-icon">✓</span><span>' +
+    '<b>Simulación, sin cobro real</b>No se conecta a Stripe ni a un banco. No introduzcas números de tarjeta reales; elige el resultado de prueba de abajo.</span></div>' +
+    '<div class="form-section"><h2>Destino del pedido</h2><div class="form-grid">' +
+    '<div class="field"><label for="demo-city">Localidad de destino</label>' +
+    '<input id="demo-city" name="city" maxlength="60" autocomplete="off" placeholder="Por ejemplo, Córdoba" required /></div>' +
+    '<div class="field"><label for="demo-postal">Código postal de España</label>' +
+    '<input id="demo-postal" name="postalCode" inputmode="numeric" pattern="[0-9]{5}" minlength="5" maxlength="5" autocomplete="off" placeholder="14001" title="Escribe un código postal español de 5 cifras" required /></div>' +
+    '</div><p class="field-hint">Usa datos ficticios. El destino solo se guarda en esta sesión para mostrar el seguimiento; no se envía a ningún servidor.</p></div>' +
+    '<div class="form-section"><h2>Resultado del pago</h2>' +
+    '<div class="mock-payment-card" aria-hidden="true"><div class="mock-card-top"><strong>STI PAY</strong><span>TEST</span></div>' +
+    '<div class="mock-card-chip"></div><div class="mock-card-number">•••• &nbsp; •••• &nbsp; •••• &nbsp; DEMO</div>' +
+    '<div class="mock-card-bottom"><span>TARJETA FICTICIA</span><span>PRUEBA</span></div></div>' +
+    '<fieldset class="demo-result-options"><legend>Elige qué respuesta simulará la pasarela</legend>' +
+    '<label><input type="radio" name="demo-payment-result" value="approved" checked />' +
+    '<span><strong>Pago aprobado</strong><small>Confirma el pedido y muestra su seguimiento.</small></span></label>' +
+    '<label><input type="radio" name="demo-payment-result" value="declined" />' +
+    '<span><strong>Pago rechazado</strong><small>Muestra un error de prueba y conserva el carrito.</small></span></label>' +
+    '</fieldset></div>' +
+    '<div id="checkout-error" class="notice-banner" role="status" aria-live="polite" hidden></div>' +
+    '<button class="button button-primary demo-pay-button" type="submit">Confirmar pago simulado · ' + money(cartTotal()) + '</button>' +
+    '<p class="summary-caption">No se envían datos de tarjeta, personales ni del pedido.</p>' +
+    '</form>' + demoOrderSummary() + '</div>' +
+    '<div class="notice-banner demo-shipping-note"><strong>Importante:</strong> el seguimiento y los plazos son orientativos para la actividad. No se prepara ni se envía ningún paquete.</div>' +
+    '</div>';
+}
+
+function successPage() {
+  let order = null;
+  try { order = JSON.parse(sessionStorage.getItem(DEMO_ORDER_KEY) || "null"); } catch {}
+  if (!order) {
+    return '<div class="wrap"><section class="checkout-success"><div class="success-icon">!</div>' +
+      '<h2>No hay ningún pedido de prueba.</h2><p>Vuelve a la tienda y completa la simulación de pago para ver el seguimiento.</p>' +
+      '<a class="button button-primary" href="/tienda" data-link>Volver a la tienda</a></section></div>';
+  }
+
+  const placed = new Date(order.createdAt);
+  const preparation = addBusinessDays(placed, 1);
+  const dispatch = addBusinessDays(placed, 2);
+  const etaStart = new Date(order.etaStart);
+  const etaEnd = new Date(order.etaEnd);
+  const tracking = [
+    { title: "Pedido recibido", detail: "Pago de demostración aprobado · " + formatDemoDate(order.createdAt, true), state: "complete" },
+    { title: "Preparación", detail: "Etapa prevista · " + formatDemoDate(preparation), state: "upcoming" },
+    { title: "En camino", detail: "Salida estimada · " + formatDemoDate(dispatch), state: "upcoming" },
+    { title: "Entrega estimada", detail: "Entre el " + formatDemoDate(etaStart) + " y el " + formatDemoDate(etaEnd) + " · " + safe(order.zone), state: "upcoming" }
+  ].map(step => '<li class="tracking-step ' + step.state + '"><span class="tracking-marker">' +
+    (step.state === "complete" ? "✓" : "") + '</span><div><strong>' + step.title +
+    '</strong><p>' + step.detail + '</p></div></li>').join("");
+
+  const items = order.items.map(item => '<li><span>' + safe(item.name) + ' <small>× ' +
+    item.quantity + '</small></span><strong>' + money(item.lineTotal) + '</strong></li>').join("");
+
+  return '<div class="wrap checkout-page"><section class="page-hero"><div class="eyebrow">Pedido confirmado</div>' +
+    '<h1>Tu pedido de prueba.</h1><p>La pasarela simulada ha aprobado el pago; no se ha realizado ningún cobro.</p></section>' +
+    '<section class="order-confirmation"><div class="order-confirmation-head"><div><span class="demo-mode-badge">PEDIDO DEMO</span>' +
+    '<h2>Pedido ' + safe(order.number) + '</h2><p>Registrado el ' + formatDemoDate(order.createdAt, true) + '</p></div>' +
+    '<div class="order-total"><small>Total de prueba</small><strong>' + money(order.total) + '</strong></div></div>' +
+    '<div class="order-facts"><div><span>Destino</span><strong>' + safe(order.city) + ' · ' + safe(order.postalCode) + '</strong></div>' +
+    '<div><span>Plazo estimado</span><strong>' + formatDemoDate(etaStart) + ' – ' + formatDemoDate(etaEnd) + '</strong></div></div>' +
+    '<h3>Procedimiento del pedido</h3><ol class="order-tracking">' + tracking + '</ol>' +
+    '<div class="order-items-panel"><h3>Artículos del pedido</h3><ul class="demo-order-items">' + items + '</ul></div>' +
+    '<div class="notice-banner demo-shipping-note"><strong>Seguimiento simulado:</strong> las etapas y fechas muestran un ejemplo académico. No existe una expedición real ni se enviará un paquete.</div>' +
+    '<a class="button button-primary" href="/tienda" data-link>Seguir comprando</a></section></div>';
+}
+
+function verifyPayment() {}
 function contactPage(){return `<div class="wrap contact-page"><section class="page-hero"><div class="eyebrow">Contacto</div><h1>Hablemos de prácticas.</h1><p>¿Tienes una pregunta sobre la selección de kits? Déjanos un mensaje de demostración.</p></section><div class="contact-layout"><aside class="contact-aside"><div class="eyebrow" style="color:#c7df8b">Estamos aquí</div><h2>Una tienda creada para aprender haciendo.</h2><p>Este formulario sirve para mostrar la página de contacto de la práctica. No envía datos ni está conectado a una bandeja de correo.</p><div class="contact-symbol" aria-hidden="true">✳</div><p><strong>STI Marketplace</strong><br />Proyecto educativo · catálogo orientativo</p></aside><form class="contact-form" id="contact-form"><div class="form-grid"><div class="field"><label for="contact-name">Nombre</label><input id="contact-name" name="name" autocomplete="name" required /></div><div class="field"><label for="contact-email">Correo electrónico</label><input id="contact-email" name="email" type="email" autocomplete="email" required /></div><div class="field full"><label for="subject">Asunto</label><select id="subject" name="subject"><option>Consulta sobre un producto</option><option>Consulta sobre la práctica</option><option>Otra consulta</option></select></div><div class="field full"><label for="message">Mensaje</label><textarea id="message" name="message" required></textarea></div></div><button class="button button-primary" type="submit">Enviar mensaje de prueba <span>↗</span></button><div class="notice-banner"><strong>Formulario de demostración:</strong> el mensaje solo se valida en esta página; no se envía a nadie ni se guarda.</div><div id="contact-status" role="status" aria-live="polite"></div></form></div></div>`}
 function notFound(){return `<div class="wrap page-hero"><div class="eyebrow">Página no encontrada</div><h1>Esta ruta no existe.</h1><a class="button button-primary" href="/" data-link>Volver al inicio</a></div>`}
 function render(){const current=route();setActiveNav(current.page==="home"?"home":current.page==="shop"||current.page==="product"?"shop":current.page==="contact"?"contact":"");const pages={home,shop,cart:cartPage,checkout:checkoutPage,success:successPage,contact:contactPage,notfound:notFound};app.innerHTML=current.page==="product"?productPage(current.product):pages[current.page]();updateCount();app.focus({preventScroll:true});if(current.page==="success")verifyPayment()}
@@ -40,6 +161,80 @@ function changeCart(id,delta){cart[id]=Math.max(0,(cart[id]||0)+delta);if(!cart[
 document.addEventListener("click",event=>{const link=event.target.closest("a[data-link]");if(link){event.preventDefault();go(link.getAttribute("href"));return}const add=event.target.closest("[data-add]");if(add){const qty=add.dataset.qtySource==="detail"?selectedQty:1;addToCart(add.dataset.add,qty);return}const cartChange=event.target.closest("[data-cart-change]");if(cartChange){changeCart(cartChange.dataset.cartChange,Number(cartChange.dataset.delta));return}const remove=event.target.closest("[data-remove]");if(remove){delete cart[remove.dataset.remove];saveCart();render();notify("Producto eliminado");return}const qtyButton=event.target.closest("[data-detail-qty]");if(qtyButton){selectedQty=Math.max(1,Math.min(10,selectedQty+Number(qtyButton.dataset.detailQty)));document.getElementById("detail-qty").textContent=selectedQty;return}const filter=event.target.closest("[data-filter]");if(filter){document.querySelectorAll("[data-filter]").forEach(b=>b.classList.toggle("active",b===filter));applyFilter(filter.dataset.filter);return}});
 function applyFilter(category){const sort=document.getElementById("sort")?.value||"featured";let products=category==="Todos"?PRODUCTS:PRODUCTS.filter(p=>p.category===category);if(sort==="price-asc")products=[...products].sort((a,b)=>a.price-b.price);if(sort==="price-desc")products=[...products].sort((a,b)=>b.price-a.price);document.getElementById("catalog-grid").innerHTML=products.length?products.map(productCard).join(""):`<div class="notice-banner">No hay productos en esta categoría.</div>`}
 document.addEventListener("change",event=>{if(event.target.id==="sort"){const active=document.querySelector("[data-filter].active")?.dataset.filter||"Todos";applyFilter(active)}});
-document.addEventListener("submit",async event=>{if(event.target.id==="checkout-form"){event.preventDefault();const button=event.target.querySelector('button[type="submit"]');const status=document.getElementById("checkout-error");button.disabled=true;button.textContent="Conectando con Stripe…";if(status){status.hidden=true;status.textContent=""}try{const response=await fetch("/api/checkout",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({items:cartRows().map(p=>({id:p.id,quantity:p.qty}))})});const data=await response.json();if(!response.ok||!data.url)throw new Error(data.error||"Stripe no está disponible.");const checkoutUrl=new URL(data.url);if(checkoutUrl.origin!=="https://checkout.stripe.com")throw new Error("Stripe devolvió una dirección de pago no válida.");location.assign(checkoutUrl.href)}catch(error){button.disabled=false;button.textContent="Continuar a Stripe en modo prueba ↗";if(status){status.textContent=error.message||"No se pudo conectar con Stripe.";status.hidden=false}else notify(error.message||"No se pudo conectar con Stripe.")}return}if(event.target.id==="contact-form"){event.preventDefault();if(!event.target.reportValidity())return;document.getElementById("contact-status").innerHTML='<div class="notice-banner"><strong>Mensaje de prueba validado.</strong> No se ha enviado ni guardado.</div>';event.target.reset()}});
+document.addEventListener("input", event => {
+  if (event.target.id !== "demo-postal") return;
+  const preview = document.getElementById("delivery-preview");
+  if (!preview) return;
+  if (!/^\d{5}$/.test(event.target.value)) {
+    preview.textContent = "Introduce un código postal";
+    return;
+  }
+  const estimate = deliveryWindow(event.target.value);
+  preview.textContent = estimate.min + "–" + estimate.max + " días laborables · " + estimate.zone;
+}, true);
+
+document.addEventListener("submit", event => {
+  if (event.target.id === "contact-form") {
+    event.preventDefault();
+    if (!event.target.reportValidity()) return;
+    document.getElementById("contact-status").innerHTML = '<div class="notice-banner"><strong>Mensaje de prueba validado.</strong> No se ha enviado ni guardado.</div>';
+    event.target.reset();
+    return;
+  }
+  if (event.target.id !== "checkout-form") return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  const form = event.target;
+  if (!form.reportValidity()) return;
+
+  const button = form.querySelector('button[type="submit"]');
+  const status = document.getElementById("checkout-error");
+  const result = new FormData(form).get("demo-payment-result");
+  if (result === "declined") {
+    status.textContent = "Pago de prueba rechazado. No se ha registrado el pedido y el carrito se conserva.";
+    status.hidden = false;
+    status.classList.add("demo-payment-error");
+    button.disabled = false;
+    button.textContent = "Reintentar pago simulado";
+    return;
+  }
+
+  const city = String(new FormData(form).get("city") || "").trim();
+  const postalCode = String(new FormData(form).get("postalCode") || "").trim();
+  const estimate = deliveryWindow(postalCode);
+  const now = new Date();
+  const etaStart = addBusinessDays(now, estimate.min);
+  const etaEnd = addBusinessDays(now, estimate.max);
+  const items = cartRows().map(p => ({
+    name: p.name,
+    quantity: p.qty,
+    lineTotal: p.price * p.qty
+  }));
+  const order = {
+    number: "STI-" + now.toISOString().slice(0, 10).replace(/-/g, "") + "-" +
+      Math.random().toString(36).slice(2, 7).toUpperCase(),
+    createdAt: now.toISOString(),
+    city,
+    postalCode,
+    zone: estimate.zone,
+    etaStart: etaStart.toISOString(),
+    etaEnd: etaEnd.toISOString(),
+    total: cartTotal(),
+    items
+  };
+
+  try {
+    sessionStorage.setItem(DEMO_ORDER_KEY, JSON.stringify(order));
+  } catch {
+    status.textContent = "El navegador no pudo guardar el resumen temporal. El carrito sigue intacto.";
+    status.hidden = false;
+    button.disabled = false;
+    return;
+  }
+
+  cart = {};
+  saveCart();
+  go("/checkout/success");
+}, true);
 document.getElementById("menu-toggle" ).addEventListener("click",event=>{const open=document.body.classList.toggle("mobile-nav-open");event.currentTarget.setAttribute("aria-expanded",String(open))});
 window.addEventListener("popstate",render);render();
