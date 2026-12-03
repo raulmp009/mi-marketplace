@@ -1,0 +1,14 @@
+{
+  "name": "mi-marketplace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Marketplace educativo para prácticas orientativas de 1º STI",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "preview": "wrangler preview"
+  },
+  "devDependencies": {
+    "wrangler": "^4.135.0"
+  }
+}
