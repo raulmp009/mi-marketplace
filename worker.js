@@ -15,11 +15,23 @@ function validOrigin(request) {
   return origin === new URL(request.url).origin;
 }
 
+function testSecret(env) {
+  const secret = env.STRIPE_SECRET_KEY;
+  return typeof secret === "string" && secret.startsWith("sk_test_") ? secret : null;
+}
+
+function isTestSession(session, expectedId) {
+  return typeof session?.id === "string"
+    && session.id.startsWith("cs_test_")
+    && session.livemode === false
+    && (!expectedId || session.id === expectedId);
+}
+
 async function stripeFetch(path, secret, options = {}) {
-  return fetch(`https://api.stripe.com/v1/${path}`, {
+  return fetch("https://api.stripe.com/v1/" + path, {
     ...options,
     headers: {
-      authorization: `Bearer ${secret}`,
+      authorization: "Bearer " + secret,
       ...(options.headers || {}),
     },
   });
@@ -27,7 +39,8 @@ async function stripeFetch(path, secret, options = {}) {
 
 async function createCheckout(request, env) {
   if (!validOrigin(request)) return json({ error: "Origen no permitido." }, 403);
-  if (!env.STRIPE_SECRET_KEY || !env.STRIPE_SECRET_KEY.startsWith("sk_test_")) {
+  const secret = testSecret(env);
+  if (!secret) {
     return json({ error: "Stripe no está configurado en modo de prueba. Añade la clave secreta sk_test_ en Cloudflare." }, 503);
   }
 
@@ -41,12 +54,12 @@ async function createCheckout(request, env) {
   const origin = new URL(request.url).origin;
   form.set("mode", "payment");
   form.set("locale", "es");
-  form.set("success_url", `${origin}/checkout/success?session_id={CHECKOUT_SESSION_ID}`);
-  form.set("cancel_url", `${origin}/checkout?cancelled=1`);
+  form.set("success_url", origin + "/checkout/success?session_id={CHECKOUT_SESSION_ID}");
+  form.set("cancel_url", origin + "/checkout?cancelled=1");
   form.set("metadata[demo]", "true");
 
   let count = 0;
-  for (const item of payload.items) {
+  for (const [index, item] of payload.items.entries()) {
     const product = PRODUCTS[item?.id];
     const quantity = Number(item?.quantity);
     if (!product || !Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
@@ -54,20 +67,21 @@ async function createCheckout(request, env) {
     }
     count += quantity;
     if (count > 20) return json({ error: "El carrito supera el límite de unidades de prueba." }, 400);
-    const index = count - quantity;
-    form.set(`line_items[${index}][price_data][currency]`, "eur");
-    form.set(`line_items[${index}][price_data][unit_amount]`, String(product.amount));
-    form.set(`line_items[${index}][price_data][product_data][name]`, product.name);
-    form.set(`line_items[${index}][quantity]`, String(quantity));
+
+    const line = "line_items[" + index + "]";
+    form.set(line + "[price_data][currency]", "eur");
+    form.set(line + "[price_data][unit_amount]", String(product.amount));
+    form.set(line + "[price_data][product_data][name]", product.name);
+    form.set(line + "[quantity]", String(quantity));
   }
 
-  const response = await stripeFetch("checkout/sessions", env.STRIPE_SECRET_KEY, {
+  const response = await stripeFetch("checkout/sessions", secret, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: form,
   });
   const result = await response.json();
-  if (!response.ok || !result.url) {
+  if (!response.ok || !result.url || !isTestSession(result) || new URL(result.url).origin !== "https://checkout.stripe.com") {
     return json({ error: "Stripe no pudo crear la sesión de prueba. Revisa la clave de prueba de Cloudflare." }, 502);
   }
   return json({ url: result.url });
@@ -76,13 +90,14 @@ async function createCheckout(request, env) {
 async function readSession(request, env) {
   const sessionId = new URL(request.url).searchParams.get("session_id") || "";
   if (!/^cs_test_[A-Za-z0-9]+$/.test(sessionId)) return json({ error: "Sesión de prueba no válida." }, 400);
-  if (!env.STRIPE_SECRET_KEY || !env.STRIPE_SECRET_KEY.startsWith("sk_test_")) {
-    return json({ error: "Stripe no está configurado en modo de prueba." }, 503);
-  }
+  const secret = testSecret(env);
+  if (!secret) return json({ error: "Stripe no está configurado en modo de prueba." }, 503);
 
-  const response = await stripeFetch(`checkout/sessions/${encodeURIComponent(sessionId)}`, env.STRIPE_SECRET_KEY);
+  const response = await stripeFetch("checkout/sessions/" + encodeURIComponent(sessionId), secret);
   const result = await response.json();
-  if (!response.ok || result.livemode === true) return json({ error: "No se pudo verificar el pago de prueba." }, 502);
+  if (!response.ok || !isTestSession(result, sessionId)) {
+    return json({ error: "No se pudo verificar el pago de prueba." }, 502);
+  }
   return json({ status: result.status, payment_status: result.payment_status, demo: result.metadata?.demo === "true" });
 }
 
